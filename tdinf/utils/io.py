@@ -116,28 +116,52 @@ def get_pe_samples(path):
         parameter estimation samples released by the LVC
     """
     # Load in posterior samples
-
     if '.h5' in path or '.hdf5' in path:
         with h5py.File(path, 'r') as f:
-            try:
+
+            name_list = ['NRSur7dq4', 'C01:IMRPhenomXPHM', 'Exp0']
+            search_list = ['NRSur7dq4', 'IMRPhenomXPHM']
+
+            pe_samples = None
+
+            # 1. Try exact matches
+            for name in name_list:
                 try:
-                    pe_samples = f['NRSur7dq4']['posterior_samples'][()]
-                except: 
-                    try:
-                        pe_samples = f['C01:IMRPhenomXPHM']['posterior_samples'][()]
-                    except: 
-                        pe_samples = f['Exp0']['posterior_samples'][()]
-            except:
-                # hdf5 --> dict
+                    pe_samples = f[name]['posterior_samples'][()]
+                    print(f"Using exact match for pe samples from h5 file: {name}")
+                    break
+                except (KeyError, TypeError):
+                    continue
+
+            # 2. Try partial matches in HDF5 keys
+            if pe_samples is None:
+                for name in search_list:
+                    for key in f.keys():
+                        if name in key:
+                            try:
+                                pe_samples = f[key]['posterior_samples'][()]
+                                print(f"Using partial match for pe samples from h5 file: {key}")
+                                break
+                            except (KeyError, TypeError):
+                                continue
+
+                    if pe_samples is not None:
+                        break
+
+            # 3. Fall back to hdf5 --> dict
+            if pe_samples is None:
+                print("Using hdf5_to_dict fallback")
                 pe_samples_dict = hdf5_to_dict(f)['posterior']
-    
+
                 if isinstance(pe_samples_dict, np.ndarray):
                     pe_samples = pe_samples_dict
-    
+
                 else:
                     # dict --> a structured array with labels
-                    pe_samples = np.rec.fromarrays([pe_samples_dict[key] for key in pe_samples_dict],
-                                                   names=list(pe_samples_dict.keys()))
+                    pe_samples = np.rec.fromarrays(
+                        [pe_samples_dict[key] for key in pe_samples_dict],
+                        names=list(pe_samples_dict.keys()))
+                    
     else: 
         pe_samples = np.genfromtxt(path, names=True)
 
