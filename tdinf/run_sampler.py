@@ -1102,6 +1102,10 @@ def run_eryn(likelihood_manager, args, kwargs, sampler_kwargs, reference_paramet
         else:
             print(f'{key} not being used.')
 
+    # iterations should to be total iterations not iterations * thin_by. The sampler internally multiplies iterations with thin_by.
+    if SAMPLER['thin_by'] > 1:
+        SAMPLER['iterations'] /= SAMPLER['thin_by']
+
     # the two settings that choose the samples are checked now, not after a run of many hours
     if SAMPLER['burn_in_percent'] is not None:
         try:
