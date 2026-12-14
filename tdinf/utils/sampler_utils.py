@@ -424,8 +424,8 @@ def eryn_burn_in_and_thin(cold_chain, ln_posterior=None, burn_in_percent=None):
         why = (f"the larger of 5 x the largest autocorrelation time ({tau_burn}) and the ln p plateau "
                + ("(not given)" if found is None else f"({plateau}{'' if found else ', none found: half of the run'})"))
         if burnin > n // 2:
-            print(f"WARNING: the burn-in rule asks for {burnin} of {n} steps, more than half of the run: using half. The run is short for its autocorrelation time or ln p has not settled.")
-            burnin = n // 2
+            print(f"WARNING: the burn-in rule asks for {burnin} of {n} steps, more than half of the run".)
+            #burnin = n // 2
     burnin = int(min(max(burnin, 0), max(n - 2, 0)))
     try:
         post = cold_chain[burnin:] if n - burnin >= 50 else cold_chain
