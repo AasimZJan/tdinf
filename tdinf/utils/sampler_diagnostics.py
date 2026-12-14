@@ -145,7 +145,7 @@ Caveat: the cold chains of an ensemble are not independent runs, so R-hat betwee
 # ==============================================================================================================================================
 matplotlib.use("Agg")
 
-__all__ = ["Run", "read_emcee_h5", "analyze", "build_report", "get_layout", "candidate_layouts", "detect_layout", "TDINF_DEFAULT_BOUNDS", "FLAG_RULES_VERSION",
+__all__ = ["Run", "read_emcee_h5", "analyze", "build_report", "get_layout", "candidate_layouts", "layout_for_ndim", "detect_layout", "TDINF_DEFAULT_BOUNDS", "FLAG_RULES_VERSION",
            "decode_samples", "integrated_autocorr_time", "mean_acf", "split_rhat", "rhat_bulk_tail",
            "estimate_burnin", "burn_scan", "report_from_args", "infer_layout_from_file"]
 
@@ -176,22 +176,27 @@ def _style():
 
 # ============================================================================== tdinf layout and decoding
 
-def get_layout(spin_model, vary_skypos, vary_time):
+def get_layout(spin_model, vary_skypos, vary_time, eccentric=False):
     """
     Names of the columns of a tdinf emcee chain, in order (identical to tdinf's `sampled_keys`).
     Logistic-transformed parameters carry the prefix x_; angles are stored as (x, y) pairs;
     c1_*, c2_* are spin direction vectors.
 
     spin_model : 'precessing', 'aligned' or 'none';  vary_skypos, vary_time : bool
+    eccentric : bool, as --eccentric-analysis: adds x_eccentricity (after the spin magnitudes) and the angle mean_anomaly_x, mean_anomaly_y (after phase_y)
     """
     if spin_model not in ("precessing", "aligned", "none"):
         raise ValueError("spin_model must be 'precessing', 'aligned' or 'none'")
     keys = ["x_total_mass", "x_mass_ratio", "x_luminosity_distance", "x_cos_inclination"]
     if spin_model != "none":
         keys += ["x_spin1_magnitude", "x_spin2_magnitude"]
+    if eccentric:
+        keys += ["x_eccentricity"]
     if vary_skypos:
         keys += ["x_sin_declination"]
     keys += ["phase_x", "phase_y"]
+    if eccentric:
+        keys += ["mean_anomaly_x", "mean_anomaly_y"]
     if vary_skypos:
         keys += ["right_ascension_x", "right_ascension_y", "polarization_x", "polarization_y"]
     if spin_model == "precessing":
@@ -204,23 +209,42 @@ def get_layout(spin_model, vary_skypos, vary_time):
 
 
 def candidate_layouts(ndim):
-    """All (spin_model, vary_skypos, vary_time) configurations that give `ndim` columns."""
+    """All (spin_model, vary_skypos, vary_time, eccentric) configurations that give `ndim` columns."""
     out = []
-    for spin_model, sky, time_ in itertools.product(("precessing", "aligned", "none"), (False, True), (False, True)):
-        if len(get_layout(spin_model, sky, time_)) == ndim:
-            out.append(dict(spin_model=spin_model, vary_skypos=sky, vary_time=time_))
+    for spin_model, sky, time_, ecc in itertools.product(("precessing", "aligned", "none"), (False, True), (False, True), (False, True)):
+        if len(get_layout(spin_model, sky, time_, ecc)) == ndim:
+            out.append(dict(spin_model=spin_model, vary_skypos=sky, vary_time=time_, eccentric=ecc))
     return out
 
 
+def layout_for_ndim(ndim, vary_skypos, vary_time, eccentric=None, spin_model=None):
+    """
+    Which tdinf layout a file with `ndim` sampled columns has, given the --vary-skypos / --vary-time flags.
+    eccentric : True / False as --eccentric-analysis; None (default) works it out from the column count (it is then an error if both fit).
+    spin_model : given, or inferred from the column count.
+    Returns (spin_model, eccentric, names). Raises a ValueError listing the configurations that would fit.
+    """
+    sky, tm = bool(vary_skypos), bool(vary_time)
+    models = (spin_model,) if spin_model else ("precessing", "aligned", "none")
+    eccs = (bool(eccentric),) if eccentric is not None else (False, True)
+    ok = [(m, e) for m in models for e in eccs if len(get_layout(m, sky, tm, e)) == ndim]
+    if len(ok) != 1:
+        raise ValueError(f"{ndim} sampled columns, which do not match --vary-skypos={sky} --vary-time={tm}"
+                         + (f" --eccentric-analysis={bool(eccentric)}" if eccentric is not None else "")
+                         + f". Run configurations with {ndim} columns: {candidate_layouts(ndim)}")
+    m, e = ok[0]
+    return m, e, get_layout(m, sky, tm, e)
+
+
 # Prior bounds that tdinf's run_sampler uses unless the command line changes them. They are NOT stored in the h5 file.
-TDINF_DEFAULT_BOUNDS = dict(mtot_lim=(200, 350), q_lim=(0.17, 1), dist_lim=(100, 10000), chi_lim=(0, 0.99))
+TDINF_DEFAULT_BOUNDS = dict(mtot_lim=(200, 350), q_lim=(0.17, 1), dist_lim=(100, 10000), chi_lim=(0, 0.99), ecc_lim=(0.0, 0.4))
 
 
 def detect_layout(names):
-    """If `names` is a tdinf column layout, return dict(spin_model, vary_skypos, vary_time); otherwise None."""
-    for spin_model, sky, time_ in itertools.product(("precessing", "aligned", "none"), (False, True), (False, True)):
-        if list(names) == get_layout(spin_model, sky, time_):
-            return dict(spin_model=spin_model, vary_skypos=sky, vary_time=time_)
+    """If `names` is a tdinf column layout, return dict(spin_model, vary_skypos, vary_time, eccentric); otherwise None."""
+    for spin_model, sky, time_, ecc in itertools.product(("precessing", "aligned", "none"), (False, True), (False, True), (False, True)):
+        if list(names) == get_layout(spin_model, sky, time_, ecc):
+            return dict(spin_model=spin_model, vary_skypos=sky, vary_time=time_, eccentric=ecc)
     return None
 
 
@@ -233,13 +257,14 @@ def _inv_logit(y, lo, hi):
 
 
 def decode_samples(chain, spin_model, vary_skypos, vary_time, mtot_lim, q_lim, dist_lim, chi_lim,
-                   fixed=None, f_ref=None, check_layout=True):
+                   fixed=None, f_ref=None, check_layout=True, eccentric=False, ecc_lim=(0.0, 0.4)):
     """
     Convert sampled numbers (last axis = columns of get_layout) into physical parameters.
 
     mtot_lim, q_lim, dist_lim, chi_lim : (low, high) prior bounds of the run (from its command line).
     fixed : values of parameters that were not sampled: 'right_ascension', 'declination', 'polarization'
             (if not vary_skypos) and 'geocenter_time' (if not vary_time).
+    eccentric, ecc_lim : the run used --eccentric-analysis (adds eccentricity and mean_anomaly) and its --eccentricity-prior-bounds (default 0 0.4).
     f_ref : if given and lalsimulation is installed, theta_jn, phi_jl, tilt1, tilt2, phi12 come from LAL;
             otherwise tilt1, tilt2, phi12 are computed analytically and theta_jn, phi_jl are omitted.
     Returns a dict of arrays with the shape of chain[..., 0].
@@ -248,7 +273,7 @@ def decode_samples(chain, spin_model, vary_skypos, vary_time, mtot_lim, q_lim, d
     """
     fixed = {} if fixed is None else fixed
     chain = np.asarray(chain, dtype=float)
-    keys = get_layout(spin_model, vary_skypos, vary_time)
+    keys = get_layout(spin_model, vary_skypos, vary_time, eccentric)
     if chain.shape[-1] != len(keys):
         raise ValueError(f"chain has {chain.shape[-1]} columns but this configuration has {len(keys)}: {keys}. "
                          f"Configurations with {chain.shape[-1]} columns: {candidate_layouts(chain.shape[-1])}")
@@ -266,6 +291,9 @@ def decode_samples(chain, spin_model, vary_skypos, vary_time, mtot_lim, q_lim, d
     out["luminosity_distance"] = _inv_logit(col["x_luminosity_distance"], *dist_lim)
     out["inclination"] = np.arccos(_inv_logit(col["x_cos_inclination"], -1.0, 1.0))
     out["phase"] = np.arctan2(col["phase_y"], col["phase_x"])
+    if eccentric:
+        out["eccentricity"] = _inv_logit(col["x_eccentricity"], *ecc_lim)
+        out["mean_anomaly"] = np.arctan2(col["mean_anomaly_y"], col["mean_anomaly_x"]) + np.pi     # tdinf: CartesianAngle('mean_anomaly', phase_offset=pi)
     out["mass_1"] = out["total_mass"] / (1.0 + out["mass_ratio"])
     out["mass_2"] = out["total_mass"] - out["mass_1"]
     out["chirp_mass"] = (out["mass_1"] * out["mass_2"]) ** 0.6 / out["total_mass"] ** 0.2
@@ -449,7 +477,7 @@ class Run:
             self.derived_names.append(k)
 
     def add_physical(self, spin_model, vary_skypos, vary_time, mtot_lim, q_lim, dist_lim, chi_lim,
-                     fixed=None, keys=None, block=2000):
+                     fixed=None, keys=None, block=2000, eccentric=False, ecc_lim=(0.0, 0.4)):
         """
         Add physical parameters decoded from the sampled numbers (tdinf layout), computed in blocks of
         `block` steps so that memory stays bounded. `keys` defaults to masses (including the chirp mass), distance,
@@ -458,14 +486,18 @@ class Run:
         """
         self.physical_info = dict(mtot_lim=tuple(mtot_lim), q_lim=tuple(q_lim), dist_lim=tuple(dist_lim), chi_lim=tuple(chi_lim),
                                   fixed=dict(fixed or {}), auto=False)
+        if eccentric:
+            self.physical_info["ecc_lim"] = tuple(ecc_lim)
         want = list(keys) if keys else [k for k in _PHYSICAL_KEYS
                                          if vary_skypos or k not in ("right_ascension", "declination", "polarization")]
+        if eccentric and not keys:
+            want += [k for k in ("eccentricity", "mean_anomaly") if k not in want]
         want = [k for k in want if not (spin_model == "none" and k in ("spin1_magnitude", "spin2_magnitude", "chi_eff", "chi_p", "tilt1", "tilt2", "phi12"))]
         out = {}
         for b0 in range(0, self.n, block):
             blk = self.x[b0:b0 + block].astype(np.float64) + self.offsets      # true values, offsets added back
             dec = decode_samples(blk, spin_model, vary_skypos, vary_time, mtot_lim, q_lim,
-                                 dist_lim, chi_lim, fixed=fixed, check_layout=(b0 == 0))
+                                 dist_lim, chi_lim, fixed=fixed, check_layout=(b0 == 0), eccentric=eccentric, ecc_lim=ecc_lim)
             for k in want:
                 if k in dec:
                     out.setdefault(k, np.empty((self.n, self.nwalkers), dtype=np.float32))[b0:b0 + block] = dec[k]
@@ -2545,7 +2577,8 @@ _ARG_GROUPS = [
         ("ncpu", "--ncpu", "number of CPUs"),
         ("only_prior", "--only-prior", "sample the prior only, without the likelihood"),
         ("vary_time", "--vary-time", "sample over the geocenter time"),
-        ("vary_skypos", "--vary-skypos", "sample over right ascension, declination and polarization")]),
+        ("vary_skypos", "--vary-skypos", "sample over right ascension, declination and polarization"),
+        ("eccentric_analysis", "--eccentric-analysis", "sample over eccentricity and mean anomaly")]),
     ("Priors", [
         ("total_mass_prior_bounds", "--total-mass-prior-bounds", "detector-frame total mass range (solar masses)"),
         ("mass_ratio_prior_bounds", "--mass-ratio-prior-bounds", "mass ratio range"),
@@ -2655,7 +2688,7 @@ def _arguments_section(arguments, command_line, reference_values, run, an):
     layout = detect_layout(run.raw_names)
     rows = [("emcee file", "the file these diagnostics were made from", str(run.source)),
             ("steps in the file", "", f"{run.nsteps_total:,}"), ("walkers", "", f"{run.nwalkers}"),
-            ("sampled columns", "numbers sampled per walker", f"{run.ndim}" + (f" ({layout['spin_model']} spins; sky position {'sampled' if layout['vary_skypos'] else 'fixed'}; time {'sampled' if layout['vary_time'] else 'fixed'})" if layout else ""))]
+            ("sampled columns", "numbers sampled per walker", f"{run.ndim}" + (f" ({layout['spin_model']} spins{'; eccentricity and mean anomaly sampled' if layout.get('eccentric') else ''}; sky position {'sampled' if layout['vary_skypos'] else 'fixed'}; time {'sampled' if layout['vary_time'] else 'fixed'})" if layout else ""))]
     if run.stride > 1:
         rows.append(("steps read", run.thin_note or f"every {_ordinal(run.stride)} step", f"{run.n:,} of {run.nsteps_total:,}"))
     rows.append(("estimated burn-in", "from the ensemble-median ln p", f"step {an['est_step']:,}" if an["est_found"] else "no plateau found"))
@@ -2908,26 +2941,27 @@ def build_report(run, out_path, title=None, burn=0, trace_pages=True, explorer=T
 # ============================================================================== run_sampler integration and command line
 
 _RS_BOUNDS = (("mtot_lim", "total_mass_prior_bounds"), ("q_lim", "mass_ratio_prior_bounds"),
-              ("dist_lim", "luminosity_distance_prior_bounds"), ("chi_lim", "spin_magnitude_prior_bounds"))
+              ("dist_lim", "luminosity_distance_prior_bounds"), ("chi_lim", "spin_magnitude_prior_bounds"),
+              ("ecc_lim", "eccentricity_prior_bounds"))
 _FIXED_ALIASES = {"right_ascension": ("right_ascension", "ra"), "declination": ("declination", "dec"),
                   "polarization": ("polarization", "psi"), "geocenter_time": ("geocenter_time", "geocent_time")}
 
 
-def infer_layout_from_file(path, vary_skypos, vary_time, group="mcmc"):
+def infer_layout_from_file(path, vary_skypos, vary_time, group="mcmc", eccentric=None):
     """
     Work out which columns an emcee file holds from the number of columns and the --vary-skypos / --vary-time flags.
-    The spin model follows from the column count (precessing, aligned and spinless runs differ by 4 columns each).
+    The spin model follows from the column count (precessing, aligned and spinless runs differ by 4 columns each);
+    --eccentric-analysis adds 3 columns, and is taken from `eccentric` (True/False) or, if None, from the column count.
     Returns (spin_model, names). Raises a clear error if the flags do not match the file.
     """
     import h5py
-    sky, tm = bool(vary_skypos), bool(vary_time)
     with h5py.File(path, "r") as f:
         ndim = int(f[group]["chain"].shape[-1])
-    ok = [m for m in ("precessing", "aligned", "none") if len(get_layout(m, sky, tm)) == ndim]
-    if len(ok) != 1:
-        raise ValueError(f"{path} has {ndim} sampled columns, which does not match --vary-skypos={sky} --vary-time={tm}. "
-                         f"Run configurations with {ndim} columns: {candidate_layouts(ndim)}")
-    return ok[0], get_layout(ok[0], sky, tm)
+    try:
+        sm, _ecc, names = layout_for_ndim(ndim, vary_skypos, vary_time, eccentric)
+    except ValueError as e:
+        raise ValueError(f"{path} has {e}") from None
+    return sm, names
 
 
 def _fixed_from_json(path):
@@ -2951,9 +2985,9 @@ def _print_summary(an):
     print(f"  {len(an['flagged'])} of {an['w']} walkers flagged (rules version {FLAG_RULES_VERSION})")
 
 
-def _physical_from_args(args, kwargs, spin_model, sky, tm, fixed=None):
+def _physical_from_args(args, kwargs, spin_model, sky, tm, fixed=None, eccentric=False):
     """The `physical` settings of build_report from run_sampler's args (prior bounds, reference values of what was not sampled) and kwargs."""
-    phys = dict(spin_model=spin_model, vary_skypos=sky, vary_time=tm)
+    phys = dict(spin_model=spin_model, vary_skypos=sky, vary_time=tm, eccentric=bool(eccentric))
     for key, attr in _RS_BOUNDS:
         v = getattr(args, attr, None)
         if v is not None:
@@ -2990,12 +3024,16 @@ def report_from_args(args, kwargs=None, out_path=None, safe=True, burn=0, thin=1
     def _go():
         path = args.output_h5
         sky, tm = bool(getattr(args, "vary_skypos", False)), bool(getattr(args, "vary_time", False))
-        if spin_model is None:
-            sm, names = infer_layout_from_file(path, sky, tm, group)
-        else:
-            sm, names = spin_model, get_layout(spin_model, sky, tm)
+        ecc_flag = getattr(args, "eccentric_analysis", None)
+        import h5py
+        with h5py.File(path, "r") as f:
+            ndim = int(f[group]["chain"].shape[-1])
+        try:
+            sm, ecc, names = layout_for_ndim(ndim, sky, tm, ecc_flag, spin_model)
+        except ValueError as e:
+            raise ValueError(f"{path} has {e}") from None
         run = read_emcee_h5(path, names=names, group=group, thin=thin, max_points=max_points, max_steps=max_steps or None)
-        phys = _physical_from_args(args, kwargs, sm, sky, tm, fixed) if (isinstance(physical, str) and physical == "args") else physical
+        phys = _physical_from_args(args, kwargs, sm, sky, tm, fixed, ecc) if (isinstance(physical, str) and physical == "args") else physical
         out = out_path or (re.sub(r"\.h5$", "", str(path)) + "_diagnostics.html")
         an = build_report(run, out, title=title or f"emcee diagnostics: {os.path.basename(str(path))}", burn=burn,
                           physical=phys, arguments=args if arguments is None else arguments, command_line=command_line,
@@ -3034,6 +3072,8 @@ def emcee_main(argv=None):
     p.add_argument("--mass-ratio-prior-bounds", "--q-lim", type=float, nargs=2, default=[0.17, 1])
     p.add_argument("--luminosity-distance-prior-bounds", "--dist-lim", type=float, nargs=2, default=[100, 10000])
     p.add_argument("--spin-magnitude-prior-bounds", "--chi-lim", type=float, nargs=2, default=[0, 0.99])
+    p.add_argument("--eccentric-analysis", action="store_true", default=None, help="as in run_sampler.py: eccentricity and mean anomaly were sampled (default: worked out from the column count)")
+    p.add_argument("--eccentricity-prior-bounds", "--ecc-lim", type=float, nargs=2, default=[0.0, 0.4])
     p.add_argument("--reference-parameters", default=None,
                    help="as in run_sampler.py (json); supplies the sky position and time if they were not sampled")
     p.add_argument("--fixed-ra", type=float, default=None, help="right ascension, if it was not sampled")
@@ -3057,7 +3097,8 @@ def emcee_main(argv=None):
     args = argparse.Namespace(output_h5=a.output_h5, vary_time=a.vary_time, vary_skypos=a.vary_skypos,
                               total_mass_prior_bounds=a.total_mass_prior_bounds, mass_ratio_prior_bounds=a.mass_ratio_prior_bounds,
                               luminosity_distance_prior_bounds=a.luminosity_distance_prior_bounds,
-                              spin_magnitude_prior_bounds=a.spin_magnitude_prior_bounds, reference_parameters=a.reference_parameters)
+                              spin_magnitude_prior_bounds=a.spin_magnitude_prior_bounds, reference_parameters=a.reference_parameters,
+                              eccentric_analysis=a.eccentric_analysis, eccentricity_prior_bounds=a.eccentricity_prior_bounds)
     fixed = {k: v for k, v in (("right_ascension", a.fixed_ra), ("declination", a.fixed_dec),
                                ("polarization", a.fixed_psi), ("geocenter_time", a.fixed_time)) if v is not None}
     tokens = list(argv) if argv is not None else sys.argv[1:]
@@ -5224,17 +5265,12 @@ def eryn_report(args, kwargs=None, sampler_kwargs=None, out_path=None, safe=True
         path = getattr(args, "output_h5", None) or backend_path(args)
         sky, tm = bool(getattr(args, "vary_skypos", False)), bool(getattr(args, "vary_time", False))
         info = eryn_file_info(path, branch)
-        ok = [m for m in ("precessing", "aligned", "none") if len(get_layout(m, sky, tm)) == info["ndim"]]
-        if spin_model is None:
-            if len(ok) != 1:
-                raise ValueError(f"{path} has {info['ndim']} sampled columns, which does not match --vary-skypos={sky} --vary-time={tm}. "
-                                 f"Run configurations with {info['ndim']} columns: {candidate_layouts(info['ndim'])}")
-            sm = ok[0]
-        else:
-            sm = spin_model
-        names = get_layout(sm, sky, tm)
+        try:
+            sm, ecc, names = layout_for_ndim(info["ndim"], sky, tm, getattr(args, "eccentric_analysis", None), spin_model)
+        except ValueError as e:
+            raise ValueError(f"{path} has {e}") from None
         E = read_eryn_backend(path, names=names, max_steps=max_steps, branch=branch)
-        phys = _physical_from_args(args, kwargs, sm, sky, tm, fixed) if (isinstance(physical, str) and physical == "args") else physical
+        phys = _physical_from_args(args, kwargs, sm, sky, tm, fixed, ecc) if (isinstance(physical, str) and physical == "args") else physical
         out = out_path or default_out_path(args)
         an = build_report(E["run"], out, title=title or f"eryn diagnostics: {os.path.basename(path)}", burn=burn, physical=phys, arguments=args, reference_values=kwargs,
                              extras=make_eryn_extras(E, dpi), kind="eryn", dpi=dpi, **build_kw)
@@ -5260,11 +5296,14 @@ def _eryn_cli(argv):
     ap.add_argument("-o", "--out", default=None, help="report to write (default: <path without .h5>_diagnostics.html)")
     ap.add_argument("--vary-skypos", action="store_true", help="the run sampled the sky position (tells the layout of the columns)")
     ap.add_argument("--vary-time", action="store_true", help="the run sampled the geocenter time")
+    ap.add_argument("--eccentric-analysis", action="store_true", default=None, help="the run sampled eccentricity and mean anomaly (default: worked out from the number of columns)")
+    ap.add_argument("--eccentricity-prior-bounds", type=float, nargs=2, default=[0.0, 0.4], help="the run's eccentricity prior (default 0 0.4)")
     ap.add_argument("--max-steps", type=int, default=20000, help="read the cold chain with a stride when there are more steps than this (default 20000)")
     ap.add_argument("--burn", default="0", help="what to discard before the statistics: a number of steps, a fraction of the run (below 1), or auto (the estimated burn-in). "
                                                 "Default: nothing; the estimated burn-in is shown")
     a = ap.parse_args(argv)
-    ns = argparse.Namespace(output=a.path, output_h5=a.path, vary_skypos=a.vary_skypos, vary_time=a.vary_time, reference_parameters=None)
+    ns = argparse.Namespace(output=a.path, output_h5=a.path, vary_skypos=a.vary_skypos, vary_time=a.vary_time, reference_parameters=None,
+                            eccentric_analysis=a.eccentric_analysis, eccentricity_prior_bounds=a.eccentricity_prior_bounds)
     out = a.out or (re.sub(r"\.h5$", "", a.path) + "_diagnostics.html")
     run("eryn", ns, out_path=out, safe=False, max_steps=a.max_steps, burn=_parse_burn(a.burn))
 
