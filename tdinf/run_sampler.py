@@ -366,7 +366,7 @@ def get_injected_parameters(args, initial_run_dir='', verbose=False):
     return reference_parameters, ref_pe_samples
 
 def get_initial_walkers(likelihood_manager, args, nwalkers, ndim,
-                        reference_parameters, ref_pe_samples, verbose=True, from_prior=False): 
+                        reference_parameters, ref_pe_samples, verbose=True, from_prior=False, eryn_shape=None): 
     '''
     Function to get the correct posterior distribution (or None) for walker initialization
     '''
@@ -423,6 +423,10 @@ def get_initial_walkers(likelihood_manager, args, nwalkers, ndim,
                 draw_from = os.path.join(initial_walker_path, which_run, which_run+'.h5')
             
             print('Drawing initial walkers from a reference backend:', draw_from)
+            if eryn_shape is not None:
+                ntemps_run, nwalkers_run = eryn_shape
+                return sampler_utils.eryn_state_from_backend(draw_from, ntemps_run, nwalkers_run, ndim)
+            
             ref_backend = emcee.backends.HDFBackend(draw_from, read_only=True)
             p0 = ref_backend.get_last_sample()
             return p0
@@ -1185,7 +1189,7 @@ def run_eryn(likelihood_manager, args, kwargs, sampler_kwargs, reference_paramet
                         CONSTRUCTOR['tempering_kwargs'] = dict(tempering, ntemps=ntemps)
     else:
         backend = HDFBackend(backend_path)
-        p0 = get_initial_walkers(likelihood_manager, args, ntemps * nwalkers, ndim, reference_parameters, ref_pe_samples, from_prior=bool(SAMPLER['initialize_from_prior']))
+        p0 = get_initial_walkers(likelihood_manager, args, ntemps * nwalkers, ndim, reference_parameters, ref_pe_samples, from_prior=bool(SAMPLER['initialize_from_prior']), eryn_shape=(ntemps, nwalkers))
         coords = np.asarray(getattr(p0, 'coords', p0), dtype=float).reshape(ntemps, nwalkers, 1, ndim)
         state = State(coords={ERYN_BRANCH: coords}, inds={ERYN_BRANCH: np.ones((ntemps, nwalkers, 1), dtype=bool)})
     CONSTRUCTOR['backend'] = backend     # the one object, so that the sampler and the lines below read and write the same backend

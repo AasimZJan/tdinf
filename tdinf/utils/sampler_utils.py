@@ -457,3 +457,33 @@ def eryn_sample_steps(n_steps, nwalkers, burnin, thin, max_samples=None):
     last = int(n_steps) - 1
     first = last - stride * ((last - int(burnin)) // stride)
     return np.arange(first, int(n_steps), stride)
+
+def eryn_state_from_backend(path, ntemps, nwalkers, ndim, branch='tdinf', seed=None):
+    """
+    Last stored state of an ERYN h5 backend, every temperature with its own walkers, as ntemps*nwalkers rows of ndim
+    (the order run_eryn reshapes to (ntemps, nwalkers, 1, ndim)).
+    The same ntemps and nwalkers as the backend: the state is used as it is. Other numbers: each new temperature t starts from
+    the stored temperature min(t, ntemps_backend - 1), with nwalkers walkers drawn from its walkers (with replacement only if
+    more walkers are needed).
+    """
+    import h5py
+    rng = np.random.default_rng(seed)
+    with h5py.File(path, 'r') as f:
+        group = f['mcmc']
+        steps = int(group.attrs['iteration'])
+        if steps < 1:
+            raise ValueError(f"the Eryn backend {path} holds no steps")
+        names = [n.decode() if isinstance(n, bytes) else str(n) for n in group.attrs['branch_names']]
+        branch = branch if branch in names else names[0]
+        stored = np.asarray(group['chain'][branch][steps - 1], dtype=float)[:, :, 0, :]       # (ntemps, nwalkers, ndim)
+    if stored.shape[-1] != ndim:
+        raise ValueError(f"the backend {path} has {stored.shape[-1]} sampled columns, this run has {ndim}: the run settings (eccentric, vary-skypos, vary-time, spins) must be the same")
+    if stored.shape[:2] == (ntemps, nwalkers):
+        return stored.reshape(ntemps * nwalkers, ndim)
+    print(f"NOTE: the Eryn backend has {stored.shape[0]} temperatures x {stored.shape[1]} walkers, this run {ntemps} x {nwalkers}: "
+          "each temperature starts from the stored temperature of the same index (the last one for the extra temperatures)")
+    out = np.empty((ntemps, nwalkers, ndim))
+    for t in range(ntemps):
+        source = stored[min(t, stored.shape[0] - 1)]
+        out[t] = source[rng.choice(source.shape[0], nwalkers, replace=source.shape[0] < nwalkers)]
+    return out.reshape(ntemps * nwalkers, ndim)
