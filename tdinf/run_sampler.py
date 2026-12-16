@@ -1290,7 +1290,8 @@ def run_eryn(likelihood_manager, args, kwargs, sampler_kwargs, reference_paramet
     ln_posterior = ln_posterior_cold[keep].reshape(-1)
     if len(samples) == 0:
         raise RuntimeError(f"no samples are left after a burn-in of {burnin} and thinning by {thin} of a chain of {steps} steps: run more steps")
-    print(f"eryn finished: {len(samples)} samples")
+    available_samples = ((steps - 1 - burnin) // thin + 1) * nwalkers
+    print(f"eryn finished: maximum possible samples = {available_samples}, saving {len(samples)} samples")
     return samples, ln_posterior
 
 
