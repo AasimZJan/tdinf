@@ -42,7 +42,12 @@ class LogisticParameter:
         """
         Get required prior weight for uniform, flat prior in non-logistic space
         """
-        return -np.log(logit_jacobian(physical_value, *self.limit))
+        pv = np.asarray(physical_value, dtype=float)
+        lo, hi = self.limit
+        inside = (pv > lo) & (pv < hi)
+        safe = np.where(inside, pv, 0.5 * (lo + hi))  
+        w = -np.log(logit_jacobian(safe, lo, hi))
+        return np.where(inside, w, -np.inf)
 
     def initialize_value(self, scale=0.05):
         """
