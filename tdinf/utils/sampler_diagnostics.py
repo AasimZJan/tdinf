@@ -1826,7 +1826,7 @@ section h2{margin:0 0 4px;font-size:19px} section h3{margin:22px 0 6px;font-size
 .badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:650;color:#fff}
 .b-ok{background:var(--ok)} .b-warn{background:var(--warn)} .b-bad{background:var(--bad)} .b-na{background:var(--na)}
 .dot{display:inline-block;width:13px;height:13px;border-radius:50%;vertical-align:middle}
-.legend{display:flex;gap:20px;flex-wrap:wrap;font-size:13px;color:var(--muted);margin:10px 0 6px} .legend span{display:inline-flex;gap:7px;align-items:center}
+.legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--muted);margin:4px 0 2px} .legend span{display:inline-flex;gap:4px;align-items:center} .legend .dot{width:8px;height:8px}
 .verdict{display:flex;align-items:center;gap:12px;padding:14px 16px;border-radius:12px;margin:12px 0;border:1px solid var(--line);border-left:6px solid var(--na)}
 .verdict.ok{border-left-color:var(--ok)} .verdict.warn{border-left-color:var(--warn)} .verdict.bad{border-left-color:var(--bad)}
 table{border-collapse:collapse;width:100%;font-size:13.5px}
@@ -1843,9 +1843,10 @@ img{max-width:100%;height:auto;background:#fff;border-radius:8px;border:1px soli
 #hh-stats table{width:auto;font-size:12.5px;margin-top:8px} #hh-stats th{cursor:default}
 table.args{table-layout:fixed;width:100%} table.args th,table.args td{white-space:normal;text-align:left;vertical-align:top;overflow-wrap:anywhere;line-height:1.4}
 table.args td:first-child{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px}
+.argg{margin:6px 0;line-height:1.5}.argt{display:block;font-size:12px;font-weight:600;color:var(--muted);margin:8px 0 2px}.kv{display:inline-block;background:var(--line);border-radius:6px;padding:1px 8px;margin:2px 6px 2px 0;font-size:12.5px;overflow-wrap:anywhere;max-width:100%}.kv b{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:600;margin-right:6px}
 pre.cmd{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--line);padding:10px 12px;border-radius:8px;font-size:12.5px;margin:8px 0}
-table.checks{table-layout:fixed} table.checks th,table.checks td{white-space:normal;text-align:left;vertical-align:top;overflow-wrap:anywhere;line-height:1.4}
-@media (max-width:1150px){table.checks colgroup,table.checks thead{display:none} table.checks,table.checks tbody,table.checks tr,table.checks td{display:block;width:100%} table.checks tr{border-bottom:1px solid var(--line);padding:8px 0} table.checks td{border:0;padding:2px 0} table.checks td[data-l]::before{content:attr(data-l) \": \";color:var(--muted);font-size:12px}}
+table.checks{table-layout:fixed;font-size:12px} table.checks th,table.checks td{padding:3px 8px} table.checks td.muted{font-size:11px} table.checks th,table.checks td{white-space:normal;text-align:left;vertical-align:top;overflow-wrap:anywhere;line-height:1.4}
+@media (max-width:760px){table.checks colgroup,table.checks thead{display:none} table.checks,table.checks tbody,table.checks tr,table.checks td{display:block;width:100%} table.checks tr{border-bottom:1px solid var(--line);padding:8px 0} table.checks td{border:0;padding:2px 0} table.checks td[data-l]::before{content:attr(data-l) \": \";color:var(--muted);font-size:12px}}
 .pair{display:grid;grid-template-columns:1.15fr 1fr;gap:12px}
 .tip{display:none;position:absolute;top:70px;background:rgba(34,40,49,.92);color:#fff;font-size:12px;padding:6px 9px;border-radius:6px;pointer-events:none;line-height:1.4}
 details{margin:8px 0} summary{cursor:pointer;font-weight:600}
@@ -2643,31 +2644,26 @@ def _reconstruct_command(args_dict):
 
 
 def _arguments_section(arguments, command_line, reference_values, run, an):
-    """The 'Arguments' section: what the run was started with, and what the diagnostics used."""
+    """The 'Arguments' section, compact: what the run was started with, and what the diagnostics used (name and value only)."""
     d = None
     if arguments is not None:
         d = dict(vars(arguments)) if hasattr(arguments, "__dict__") else dict(arguments)
-    out = ['<section id="arguments"><h2>Arguments</h2>']
+    out = ['<section id="arguments"><h2>Run arguments</h2>']
 
-    def table(rows, head=("argument", "what it is", "value")):
-        t = ['<table class="args"><colgroup><col style="width:27%"><col style="width:40%"><col style="width:33%"></colgroup>'
-             f'<thead><tr><th>{head[0]}</th><th>{head[1]}</th><th>{head[2]}</th></tr></thead><tbody>']
-        for a, m, v in rows:
-            t.append(f"<tr><td>{_html.escape(a)}</td><td>{_html.escape(m)}</td><td>{_html.escape(v)}</td></tr>")
-        t.append("</tbody></table>")
-        return "".join(t)
+    def group(title, items):
+        chips = "".join(f'<span class="kv"><b>{_html.escape(a)}</b>{_html.escape(v)}</span>' for a, v in items)
+        return f'<div class="argg"><span class="argt">{_html.escape(title)}</span>{chips}</div>'
 
     if d is not None:
-        out.append('<p class="muted">The arguments the run was started with, as parsed (defaults included).</p>')
         used = set()
         for title, entries in _ARG_GROUPS:
-            rows = [(flag, meaning, _fmt_arg(d[k])) for k, flag, meaning in entries if k in d]
+            items = [(flag.split(" (")[0], _fmt_arg(d[k])) for k, flag, meaning in entries if k in d]
             used |= {k for k, _, _ in entries}
-            if rows:
-                out.append(f"<h3>{title}</h3>" + table(rows))
-        other = [("--" + k.replace("_", "-"), "", _fmt_arg(v)) for k, v in d.items() if k not in used]
+            if items:
+                out.append(group(title, items))
+        other = [("--" + k.replace("_", "-"), _fmt_arg(v)) for k, v in d.items() if k not in used]
         if other:
-            out.append("<h3>Other</h3>" + table(other))
+            out.append(group("Other", other))
         cmd = command_line if command_line else _reconstruct_command(d)
         label = "Command line" if command_line else "Command line (reconstructed from the parsed arguments)"
         out.append(f'<details><summary>{label}</summary><pre class="cmd">{_html.escape(cmd)}</pre></details>')
@@ -2675,33 +2671,14 @@ def _arguments_section(arguments, command_line, reference_values, run, an):
     if reference_values:
         sky = bool(d.get("vary_skypos")) if d is not None else None
         tm = bool(d.get("vary_time")) if d is not None else None
-        names = (("right_ascension", "right ascension (rad)", sky), ("declination", "declination (rad)", sky),
-                 ("polarization", "polarization (rad)", sky), ("geocenter_time", "geocenter time (GPS s)", tm))
-        rows = []
-        for key, label, sampled in names:
+        items = []
+        for key, sampled in (("right_ascension", sky), ("declination", sky), ("polarization", sky), ("geocenter_time", tm)):
             if key in reference_values:
-                role = ("sampled; this is only the reference value" if sampled else "fixed at this value") if sampled is not None else ""
-                rows.append((key, label + (f": {role}" if role else ""), _fmt_arg(float(reference_values[key]))))
-        if rows:
-            out.append("<h3>Reference values used by the run</h3>" + table(rows))
+                role = " (sampled; reference only)" if sampled else (" (fixed)" if sampled is not None else "")
+                items.append((key, _fmt_arg(float(reference_values[key])) + role))
+        if items:
+            out.append(group("Reference values", items))
 
-    layout = detect_layout(run.raw_names)
-    rows = [("emcee file", "the file these diagnostics were made from", str(run.source)),
-            ("steps in the file", "", f"{run.nsteps_total:,}"), ("walkers", "", f"{run.nwalkers}"),
-            ("sampled columns", "numbers sampled per walker", f"{run.ndim}" + (f" ({layout['spin_model']} spins{'; eccentricity and mean anomaly sampled' if layout.get('eccentric') else ''}; sky position {'sampled' if layout['vary_skypos'] else 'fixed'}; time {'sampled' if layout['vary_time'] else 'fixed'})" if layout else ""))]
-    if run.stride > 1:
-        rows.append(("steps read", run.thin_note or f"every {_ordinal(run.stride)} step", f"{run.n:,} of {run.nsteps_total:,}"))
-    rows.append(("estimated burn-in", "from the ensemble-median ln p", f"step {an['est_step']:,}" if an["est_found"] else "no plateau found"))
-    if an["burn_idx"] > 0:
-        rows.append(("burn-in removed", "steps removed before the statistics", f"{an['burn_step']:,}"))
-    if run.physical_info:
-        pi = run.physical_info
-        rows.append(("prior bounds for the physical parameters",
-                     "used to convert the sampled numbers" + (" (tdinf defaults)" if pi["auto"] else ""),
-                     f"total mass {pi['mtot_lim'][0]:g} to {pi['mtot_lim'][1]:g}; mass ratio {pi['q_lim'][0]:g} to {pi['q_lim'][1]:g}; "
-                     f"distance {pi['dist_lim'][0]:g} to {pi['dist_lim'][1]:g}; spin magnitude {pi['chi_lim'][0]:g} to {pi['chi_lim'][1]:g}"))
-    rows.append(("walker-flag rules", "fixed set of criteria", f"version {FLAG_RULES_VERSION}"))
-    out.append("<h3>What the diagnostics used</h3>" + table(rows, head=("setting", "what it is", "value")))
     out.append("</section>")
     return "".join(out)
 
@@ -2819,10 +2796,8 @@ def build_report(run, out_path, title=None, burn=0, trace_pages=True, explorer=T
     secs = []
     secs.append(f'<section id="overview"><h2>Overview</h2><p class="muted">Generated {time.strftime("%Y-%m-%d %H:%M")} from <code>{_html.escape(run.source)}</code>.</p>'
                 f'<div class="verdict {an["verdict"]}">{badge(an["verdict"])}<strong>{verdict_text}</strong></div>'
-                f'<div class="cards">{cards_html}</div>{burn_note}{diag_html}{checks_html}'
+                f'<div class="cards">{cards_html}</div>{burn_note}{checks_html}'
                 f'<p class="muted" style="margin-top:12px">Automated checks are heuristics. They can reveal problems but cannot prove convergence; see <a href="#methods">Methods</a>.</p></section>')
-
-    secs.append(_arguments_section(arguments, command_line, reference_values, run, an))
 
     secs.append('<section id="lnp"><h2>Log-probability</h2><p class="muted">All walkers should climb to, and then fluctuate around, the same plateau. '
                 'Each line below is one walker; flagged walkers (frozen, low ln p, offset) are red.</p>'
@@ -2923,9 +2898,14 @@ def build_report(run, out_path, title=None, burn=0, trace_pages=True, explorer=T
                 '<li>The early part of the run, before the plateau, makes R-hat, drift and N/tau look worse; the Burn-in section shows by how much.</li>'
                 '</ul></details>' + ex.get("methods", "") + '</section>')
 
-    nav_items = [("overview", "Overview"), ("arguments", "Arguments"), ("lnp", "Log-probability"), ("burnin", "Burn-in"),
-                 ("walkers", "Walkers"), ("traces", "Traces"), ("convergence", "Convergence")]
-    nav_items += [(sid, stitle) for sid, stitle, _ in ex.get("sections", [])] + [("methods", "Methods")]
+    secs.append(_arguments_section(arguments, command_line, reference_values, run, an))
+    secs.append(f'<section id="suggestions"><h2>Suggestions</h2>{diag_html}</section>')
+
+    nav_items = [("overview", "Overview"), ("lnp", "Log-probability"), ("traces", "Traces"), ("burnin", "Burn-in"),
+                 ("convergence", "Convergence"), ("walkers", "Walkers")]
+    nav_items += [(sid, stitle) for sid, stitle, _ in ex.get("sections", [])] + [("methods", "Methods"), ("arguments", "Run arguments"), ("suggestions", "Suggestions")]
+    _pos = {sid: k for k, (sid, _) in enumerate(nav_items)}
+    secs.sort(key=lambda h: _pos.get(re.match(r'<section id="([^"]+)"', h).group(1), 99))
     nav = "".join(f'<a href="#{i}">{_html.escape(t)}</a>' for i, t in nav_items)
     page = (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>{_html.escape(title)}</title><style>{_CSS}</style></head><body>'
