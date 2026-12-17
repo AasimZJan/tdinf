@@ -1826,6 +1826,7 @@ section h2{margin:0 0 4px;font-size:19px} section h3{margin:22px 0 6px;font-size
 .badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:650;color:#fff}
 .b-ok{background:var(--ok)} .b-warn{background:var(--warn)} .b-bad{background:var(--bad)} .b-na{background:var(--na)}
 .dot{display:inline-block;width:13px;height:13px;border-radius:50%;vertical-align:middle}
+.tcwrap{position:relative;display:inline-block;max-width:100%} .tcwrap img{display:block;max-width:100%;height:auto;background:none;border:0;border-radius:0;margin:0} .tcwrap img.tcbase{background:#fff} .tcwrap img.tclayer{position:absolute;left:0;top:0;width:100%;height:100%} .tcwrap img[hidden]{display:none}
 .legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--muted);margin:4px 0 2px} .legend span{display:inline-flex;gap:4px;align-items:center} .legend .dot{width:8px;height:8px}
 .verdict{display:flex;align-items:center;gap:12px;padding:14px 16px;border-radius:12px;margin:12px 0;border:1px solid var(--line);border-left:6px solid var(--na)}
 .verdict.ok{border-left-color:var(--ok)} .verdict.warn{border-left-color:var(--warn)} .verdict.bad{border-left-color:var(--bad)}
@@ -2698,6 +2699,299 @@ def _scan_table(an):
     return "".join(out)
 
 
+_CORNER_SETS = (
+    ("Masses, effective spins, eccentricity, distance, sky", ["total_mass", "mass_ratio", "chi_eff", "chi_p", "eccentricity", "mean_anomaly",
+                                                              "luminosity_distance", "geocenter_time", "inclination", "right_ascension", "declination"]),
+    ("Spins and spin angles", ["spin1_magnitude", "spin1_x", "spin1_y", "spin1_z", "spin2_magnitude", "spin2_x", "spin2_y", "spin2_z",
+                               "phi12", "phi_jl", "tilt1", "tilt2", "theta_jn"]),
+    ("Extrinsic", ["luminosity_distance", "geocenter_time", "inclination", "right_ascension", "declination", "phase", "polarization"]),
+    ("Masses, spin components, eccentricity", ["mass_1", "mass_2", "spin1_x", "spin1_y", "spin1_z", "spin2_x", "spin2_y", "spin2_z",
+                                               "eccentricity", "mean_anomaly"]),
+)
+
+
+def _decode_rows(run, X):
+    """Physical parameters (dict of arrays) of sampled rows X (..., ndim) taken from the Run (offsets are added back). None if the run cannot be decoded."""
+    pi, lay = run.physical_info, detect_layout(run.raw_names)
+    if pi is None or lay is None:
+        return None
+    return decode_samples(np.asarray(X, dtype=np.float64) + run.offsets, lay["spin_model"], lay["vary_skypos"], lay["vary_time"],
+                          pi["mtot_lim"], pi["q_lim"], pi["dist_lim"], pi["chi_lim"], fixed=pi.get("fixed"), check_layout=False,
+                          eccentric=lay["eccentric"], ecc_lim=pi.get("ecc_lim", (0.0, 0.4)))
+
+
+def _axis_label(key, dec_col):
+    """(label, values): geocenter_time is shown relative to its rounded median so that the axis is readable."""
+    if key == "geocenter_time":
+        off = float(np.round(np.nanmedian(dec_col), 3))
+        return f"geocenter_time\n- {off:.3f}", dec_col - off
+    return key, dec_col
+
+
+def plot_lnl_corner(run, an, keys, dlnl=15.0, max_color=5000, max_grey=2500, n_hist=40000, seed=0):
+    """
+    Corner plot of the post-burn-in cold-chain samples, with ln L (ln p for a run without a likelihood) as the last parameter.
+    Histograms on the diagonal, black 90% contours, points with ln L within `dlnl` of the maximum coloured by ln L (red = best), the others grey.
+    keys are tdinf physical parameter names; those the run does not have (or that do not vary) are left out. None if fewer than two remain.
+    """
+    b = an["burn_idx"]
+    lnl = getattr(run, "lnl", None)
+    has_l = lnl is not None
+    L = np.asarray(lnl if has_l else run.lnp, dtype=float)[b:].ravel()
+    good = np.flatnonzero(np.isfinite(L) & (L > -1e100))
+    if len(good) < 20:
+        return None
+    rng = np.random.default_rng(seed)
+    top = good[L[good] >= L[good].max() - dlnl]
+    top = rng.choice(top, max_color, replace=False) if len(top) > max_color else top
+    base = rng.choice(good, n_hist, replace=False) if len(good) > n_hist else good
+    idx = np.union1d(top, base)
+    Xs = run.x[b:].reshape(-1, run.ndim)[idx]
+    dec = _decode_rows(run, Xs)
+    if dec is None:
+        return None
+    cols, labels = [], []
+    for k in keys:
+        if k in dec and np.all(np.isfinite(dec[k])) and np.nanmax(dec[k]) > np.nanmin(dec[k]):
+            lab, v = _axis_label(k, np.asarray(dec[k], dtype=float))
+            cols.append(v); labels.append(lab)
+    if len(cols) < 2:
+        return None
+    cols.append(L[idx]); labels.append("ln L" if has_l else "ln p")
+    X = np.column_stack(cols)
+    Lx = X[:, -1]
+    in_base, in_top = np.isin(idx, base), np.isin(idx, top)
+    gi = np.flatnonzero(in_base & ~in_top)
+    if len(gi) > max_grey:
+        gi = rng.choice(gi, max_grey, replace=False)
+    ti = np.flatnonzero(in_top)
+    ti = ti[np.argsort(Lx[ti])]                                     # best points drawn last, on top
+    hb = np.flatnonzero(in_base)
+    lmax = Lx.max()
+    nd = X.shape[1]
+    fig, axes = plt.subplots(nd, nd, figsize=(1.45 * nd, 1.45 * nd))
+    try:
+        from scipy.ndimage import gaussian_filter as _gf
+    except Exception:
+        _gf = None
+    sc = None
+    for i in range(nd):
+        for j in range(nd):
+            ax = axes[i, j]
+            if j > i:
+                ax.axis("off"); continue
+            ax.tick_params(labelsize=7, length=2)
+            if j == i:
+                ax.hist(X[hb, i], bins=20, histtype="step", color="k", lw=1)
+                ax.set_yticks([])
+            else:
+                ax.scatter(X[gi, j], X[gi, i], s=2, c="0.6", lw=0, rasterized=True, zorder=0)
+                sc = ax.scatter(X[ti, j], X[ti, i], s=2, c=Lx[ti], cmap="rainbow", vmin=lmax - dlnl, vmax=lmax, lw=0, rasterized=True, zorder=1)
+                H, xe, ye = np.histogram2d(X[hb, j], X[hb, i], bins=25)
+                if _gf is not None:
+                    H = _gf(H, 1.0)
+                if H.max() > 0:
+                    flat = np.sort(H.ravel())[::-1]
+                    lev = flat[np.searchsorted(np.cumsum(flat) / flat.sum(), 0.9)]
+                    ax.contour(0.5 * (xe[1:] + xe[:-1]), 0.5 * (ye[1:] + ye[:-1]), H.T, levels=[lev], colors="k", linewidths=0.9, zorder=2)
+            if i == nd - 1:
+                ax.set_xlabel(labels[j], fontsize=8)
+                plt.setp(ax.get_xticklabels(), rotation=45, ha="right")
+            else:
+                ax.set_xticklabels([])
+            if j == 0 and i > 0:
+                ax.set_ylabel(labels[i], fontsize=8)
+            elif j != i:
+                ax.set_yticklabels([])
+    if sc is not None:
+        cax = fig.add_axes([0.55, 0.88, 0.40, 0.018])
+        cb = fig.colorbar(sc, cax=cax, orientation="horizontal")
+        cb.ax.tick_params(labelsize=7)
+        cb.set_label(f"{labels[-1]}  (grey: below max - {dlnl:g})", fontsize=8)
+    fig.subplots_adjust(wspace=0.08, hspace=0.08)
+    return fig
+
+
+def _dropdown_panes(sel_id, pane_cls, items):
+    """items = [(label, html)]: a drop-down that shows one of them at a time."""
+    if not items:
+        return ""
+    opts = "".join(f'<option value="{pane_cls}{k}"{" selected" if k == 0 else ""}>{_html.escape(lab)}</option>' for k, (lab, _) in enumerate(items))
+    panes = "".join(f'<div class="{pane_cls}" id="{pane_cls}{k}"{"" if k == 0 else " hidden"}>{h}</div>' for k, (_, h) in enumerate(items))
+    js = (f"document.querySelectorAll('.{pane_cls}').forEach(function(d){{d.hidden=(d.id!==document.getElementById('{sel_id}').value)}})")
+    return f'<p><select id="{sel_id}" onchange="{js}">{opts}</select></p>{panes}'
+
+
+def _lnl_corner_html(run, an, dpi=70):
+    """Corner plots coloured by ln L with a drop-down that chooses the parameter set."""
+    items = []
+    for label, keys in _CORNER_SETS:
+        try:
+            fig = plot_lnl_corner(run, an, keys)
+        except Exception as e:                                    # a plot must never break the report
+            print(f"WARNING: corner plot '{label}' skipped: {e}")
+            fig = None
+        if fig is not None:
+            items.append((label, _img(fig, label, min(dpi, 80))))
+    if not items:
+        return ""
+    what = "ln L" if getattr(run, "lnl", None) is not None else "ln p (the log posterior; this file has no separate likelihood)"
+    return ('<h3>Posterior coloured by ' + what + '</h3><p class="muted">Cold chain after the burn-in. Points within 15 of the best are coloured '
+            '(red is best), the rest are grey; black lines enclose 90%. Parameters that this run does not have or does not vary are left out. Choose the parameters: </p>'
+            + _dropdown_panes("lcsel", "lcpane", items))
+
+
+def _pick_temperatures(T, max_t=6):
+    """All temperatures, or max_t of them: the coldest, the hottest and equally spaced ones in between."""
+    if T <= max_t:
+        return list(range(T))
+    return [int(i) for i in np.unique(np.round(np.linspace(0, T - 1, max_t)).astype(int))]
+
+
+def plot_temperature_corner(run, E, keys, start, sel, per_temp=15000, seed=0, dpi=70):
+    """
+    Corner plot of the chosen temperatures on top of each other. Returns (base, layers, labels): a PNG (base64) with the axes, and one
+    transparent PNG per temperature with its histograms (diagonal) and its 50% and 90% contours, all with identical geometry so that
+    they can be stacked and switched on and off. None if fewer than two parameters can be shown.
+    """
+    P = E["chain_P"]
+    rows = np.where(E["steps_P"] >= start)[0]
+    if len(rows) < 8:
+        rows = np.arange(len(E["steps_P"]) // 2, len(E["steps_P"]))
+    rng = np.random.default_rng(seed)
+    data = {}
+    for t in sel:
+        Xt = P[rows, t].reshape(-1, P.shape[-1])
+        Lt = np.asarray(E["ll_P"][rows, t], dtype=float).ravel()
+        ok = np.flatnonzero(np.isfinite(Lt) & (Lt > -1e100))
+        if len(ok) > per_temp:
+            ok = rng.choice(ok, per_temp, replace=False)
+        d = _decode_rows(run, Xt[ok])
+        if d is None or len(ok) < 20:
+            return None
+        data[t] = (d, Lt[ok])
+    use = [k for k in keys if all(k in data[t][0] and np.all(np.isfinite(data[t][0][k])) for t in sel)
+           and np.nanmax(np.concatenate([data[t][0][k] for t in sel])) > np.nanmin(np.concatenate([data[t][0][k] for t in sel]))]
+    if len(use) < 2:
+        return None
+    cold = data[sel[0]][0]
+    labels, cols = [], {t: [] for t in sel}
+    for k in use:
+        lab, _ = _axis_label(k, np.asarray(cold[k], dtype=float))
+        off = float(np.round(np.nanmedian(cold[k]), 3)) if k == "geocenter_time" else 0.0
+        labels.append(lab)
+        for t in sel:
+            cols[t].append(np.asarray(data[t][0][k], dtype=float) - off)
+    labels.append("ln L")
+    for t in sel:
+        cols[t].append(data[t][1])
+    X = {t: np.column_stack(cols[t]) for t in sel}
+    nd = len(labels)
+    pooled = np.vstack([X[t] for t in sel])
+    lim = [tuple(np.nanpercentile(pooled[:, i], [0.5, 99.5])) for i in range(nd)]
+    lim = [(lo, hi if hi > lo else lo + 1.0) for lo, hi in lim]
+    nb = 28
+    dens = {t: [np.histogram(X[t][:, i], bins=nb, range=lim[i], density=True)[0] for i in range(nd)] for t in sel}
+    ymax = [1.1 * max(dens[t][i].max() for t in sel) for i in range(nd)]
+    edges = [np.linspace(lim[i][0], lim[i][1], nb + 1) for i in range(nd)]
+    colors = plt.cm.turbo(np.linspace(0.08, 0.95, E["ntemps"]))
+    try:
+        from scipy.ndimage import gaussian_filter as _gf
+    except Exception:
+        _gf = None
+    size = 1.45 * nd
+
+    def frame():
+        fig, axes = plt.subplots(nd, nd, figsize=(size + 0.7, size + 0.9))
+        fig.subplots_adjust(left=0.7 / (size + 0.7), right=0.995, top=0.995, bottom=0.9 / (size + 0.9), wspace=0.08, hspace=0.08)
+        for i in range(nd):
+            for j in range(nd):
+                ax = axes[i, j]
+                if j > i:
+                    ax.axis("off"); continue
+                ax.set_xlim(*lim[j]); ax.set_ylim(*(lim[i] if i != j else (0, ymax[i])))
+        return fig, axes
+
+    def b64png(fig, transparent):
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=dpi, transparent=transparent, pil_kwargs={"optimize": True})        # no tight bbox: every layer must have the same geometry
+        plt.close(fig)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    fig, axes = frame()
+    for i in range(nd):
+        for j in range(i + 1):
+            ax = axes[i, j]
+            ax.tick_params(labelsize=7, length=2)
+            if i == j:
+                ax.set_yticks([])
+            if i == nd - 1:
+                ax.set_xlabel(labels[j], fontsize=8); plt.setp(ax.get_xticklabels(), rotation=45, ha="right")
+            else:
+                ax.set_xticklabels([])
+            if j == 0 and i > 0:
+                ax.set_ylabel(labels[i], fontsize=8)
+            elif j != i:
+                ax.set_yticklabels([])
+    base = b64png(fig, False)
+
+    layers = {}
+    for t in reversed(sel):                                   # hottest first: the cold chain ends up on top
+        fig, axes = frame()
+        for i in range(nd):
+            for j in range(i + 1):
+                ax = axes[i, j]
+                ax.set_axis_off(); ax.patch.set_alpha(0)
+                if i == j:
+                    ax.stairs(dens[t][i], edges[i], color=colors[t], lw=1.8 if t == sel[0] else 1.3)
+                else:
+                    H, _, _ = np.histogram2d(X[t][:, j], X[t][:, i], bins=24, range=[lim[j], lim[i]])
+                    if _gf is not None:
+                        H = _gf(H, 1.0)
+                    if H.max() > 0:
+                        flat = np.sort(H.ravel())[::-1]
+                        cum = np.cumsum(flat) / flat.sum()
+                        levs = sorted({flat[min(np.searchsorted(cum, q), len(flat) - 1)] for q in (0.5, 0.9)})
+                        xc = lim[j][0] + (np.arange(24) + 0.5) * (lim[j][1] - lim[j][0]) / 24
+                        yc = lim[i][0] + (np.arange(24) + 0.5) * (lim[i][1] - lim[i][0]) / 24
+                        ax.contour(xc, yc, H.T, levels=levs, colors=[colors[t]], linewidths=[0.8, 1.5][:len(levs)])
+        layers[t] = b64png(fig, True)
+    return base, layers, labels
+
+
+def _temperature_corner_html(run, E, start, dpi=70):
+    """Corner plots of several temperatures on top of each other: a drop-down for the parameter set, check boxes for the temperatures."""
+    T = E["ntemps"]
+    sel = _pick_temperatures(T)
+    betas = E.get("betas_T")
+    temps = [1.0 / betas[-1, t] if betas is not None else float(t) for t in range(T)]
+    colors = plt.cm.turbo(np.linspace(0.08, 0.95, T))
+    items = []
+    for label, keys in _CORNER_SETS:
+        try:
+            res = plot_temperature_corner(run, E, keys, start, sel, dpi=min(dpi, 55))
+        except Exception as e:
+            print(f"WARNING: temperature corner plot '{label}' skipped: {e}")
+            res = None
+        if res is None:
+            continue
+        base, layers, _ = res
+        imgs = f'<img class="tcbase" alt="{_html.escape(label)}" src="data:image/png;base64,{base}">' + "".join(
+            f'<img class="tclayer" data-t="t{t}" alt="T{t}" src="data:image/png;base64,{layers[t]}">' for t in reversed(sel))
+        items.append((label, f'<div class="tcwrap">{imgs}</div>'))
+    if not items:
+        return ""
+    boxes = "".join(
+        f'<label style="margin-right:14px;white-space:nowrap"><input type="checkbox" checked onchange="var c=this.checked;document.querySelectorAll(\'.tclayer[data-t=t{t}]\').forEach(function(i){{i.hidden=!c}})"> '
+        f'<span style="display:inline-block;width:18px;height:3px;background:rgb({int(colors[t][0]*255)},{int(colors[t][1]*255)},{int(colors[t][2]*255)});vertical-align:middle"></span> T{t} ({temps[t]:.3g})</label>'
+        for t in sel)
+    note = "" if len(sel) == T else f" Only {len(sel)} of the {T} temperatures are offered: the coldest, the hottest and equally spaced ones between them."
+    return ('<h3>Posterior at every temperature</h3><p class="muted">Temperatures on top of each other after the burn-in; the colour is the temperature (T = 1 / beta; blue is cold, red is hot). '
+            'Diagonal: histograms. Off the diagonal: the 50% and 90% contours. A hotter chain is wider, and its ln L is lower. '
+            'Choose the parameters, and tick the temperatures to show.' + note + '</p>'
+            f'<p>{boxes}</p>' + _dropdown_panes("tpsel", "tppane", items))
+
+
 def build_report(run, out_path, title=None, burn=0, trace_pages=True, explorer=True, dpi=110,
                  trace_params=None, physical="auto", arguments=None, command_line=None, reference_values=None,
                  extras=None, kind="emcee", **analysis_kwargs):
@@ -2876,7 +3170,8 @@ def build_report(run, out_path, title=None, burn=0, trace_pages=True, explorer=T
                 + "<h3>tau against chain length</h3><p class=\"muted\">tau must level off, and stay under the N/50 line.</p>" + _img(plot_autocorr(an), "autocorrelation time", dpi)
                 + "<h3>Per-parameter statistics</h3>" + _params_table(an)
                 + ('<p class="muted">* tau below 3 rows of the thinned chain: not resolved at this stride. Raise the step limit or thin less.</p>'
-                   if run.stride > 1 and any(not r["tau_resolved"] for r in an["params"]) else "") + "</section>")
+                   if run.stride > 1 and any(not r["tau_resolved"] for r in an["params"]) else "")
+                + _lnl_corner_html(run, an, dpi) + "</section>")
 
     for sid, stitle, body in ex.get("sections", []):
         secs.append(f'<section id="{sid}"><h2>{_html.escape(stitle)}</h2>{body}</section>')
@@ -4826,6 +5121,7 @@ def read_eryn_backend(path, names=None, max_steps=20000, max_temp_rows=3000, max
         offsets = _column_offsets(ch[0:min(200, n), 0, :, 0, :])
         x = np.empty((len(steps), W, D), dtype=np.float32)
         lnp = np.empty((len(steps), W), dtype=np.float32)
+        lnl = np.empty((len(steps), W), dtype=np.float32)
         blk = max(stride, (block_steps // stride) * stride)
         k = 0
         for b0 in range(0, n, blk):
@@ -4833,6 +5129,7 @@ def read_eryn_backend(path, names=None, max_steps=20000, max_temp_rows=3000, max
             c = np.asarray(ch[b0:b1:stride, 0, :, 0, :], dtype=np.float64) - offsets
             lp = np.asarray(ll_ds[b0:b1:stride, 0], dtype=np.float64) + np.asarray(lp_ds[b0:b1:stride, 0], dtype=np.float64)
             x[k:k + len(c)], lnp[k:k + len(c)] = c, lp
+            lnl[k:k + len(c)] = np.asarray(ll_ds[b0:b1:stride, 0], dtype=np.float32)
             k += len(c)
         t0 = max(0, n - n_tail)
         tail_x = (np.asarray(ch[t0:n, 0, :, 0, :], dtype=np.float64) - offsets).astype(np.float32)
@@ -4872,20 +5169,23 @@ def read_eryn_backend(path, names=None, max_steps=20000, max_temp_rows=3000, max
         s3 = max(int(np.ceil(n / float(max_pop_rows))), int(np.ceil(n * T * W * D * 4 / float(max_pop_bytes))), 1)
         steps_P = np.arange(0, n, s3)
         chain_P = np.empty((len(steps_P), T, W, D), dtype=np.float32)
+        ll_P = np.empty((len(steps_P), T, W), dtype=np.float32)
         kk, step_blk = 0, max(s3, (max(block_steps // 4, 1) // s3) * s3)
         for b0 in range(0, n, step_blk):
             b1 = min(b0 + step_blk, n)
             c = np.asarray(ch[b0:b1:s3, :, :, 0, :], dtype=np.float64) - offsets
             chain_P[kk:kk + len(c)] = c
+            ll_P[kk:kk + len(c)] = np.asarray(ll_ds[b0:b1:s3], dtype=np.float32)
             kk += len(c)
         version = _h5_attr(gobj, "version")
         version = version.decode() if isinstance(version, bytes) else (str(version) if version is not None else "?")
     note = _thin_note(stride, "limit" if stride > 1 else "", n, max_steps)
     run_ = Run(x, lnp, steps, n, names=names, tail_x=tail_x, tail_lnp=tail_lnp, accepted=acc0, source=str(path), offsets=offsets, thin_note=note)
+    run_.lnl = lnl                      # cold-chain ln likelihood (the Run itself holds ln posterior)
     print(f"read {path}: {n} steps x {T} temperatures x {W} walkers x {D} parameters; cold chain stride {stride} -> {len(steps)} rows; "
           f"all temperatures: ln L at stride {s2} ({len(steps_T)} rows), chain at stride {s3} ({len(steps_P)} rows)")
     return dict(run=run_, path=str(path), n_steps=int(n), ntemps=int(T), nwalkers=int(W), ndim=int(D), version=version, stride=stride, notes=notes, offsets=offsets,
-                steps_T=steps_T, ll_T=ll_T, betas_T=betas_T, stride_T=s2, steps_P=steps_P, chain_P=chain_P, stride_P=s3,
+                steps_T=steps_T, ll_T=ll_T, betas_T=betas_T, stride_T=s2, steps_P=steps_P, chain_P=chain_P, ll_P=ll_P, stride_P=s3,
                 swaps_accepted=None if swaps is None else np.asarray(swaps, dtype=float).reshape(-1), accepted=accepted, moves=moves)
 
 
@@ -5218,6 +5518,7 @@ def make_eryn_extras(E, dpi=110):
             + "<h3>Swaps</h3><p class=\"muted\">Measured: swaps accepted over steps x walkers, from the backend counters (whole run, burn-in included). Predicted: from the stored ln likelihoods, "
               "pairing walkers of neighbouring temperatures at random after the burn-in; it needs no counter and shows what the ladder does now. Green band: 0.2 to 0.5.</p>" + swap_html
             + "<h3>ln likelihood by temperature</h3><p class=\"muted\">Temperatures must be ordered, and neighbours must overlap for swaps to be accepted.</p>" + lnl_html
+            + _temperature_corner_html(run, E, start, dpi)
             + "<h3>Move acceptance</h3>" + moves_html
             + "<h3>Population autocorrelation</h3>" + pop_html
             + ("<h3>Drift of every temperature</h3>" + drift_html + "<h3>Ensemble means by temperature</h3><p class=\"muted\">The six parameters with the longest population autocorrelation time. "
