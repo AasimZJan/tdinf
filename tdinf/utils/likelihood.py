@@ -789,6 +789,8 @@ class WaveformManager(LogisticParameterManager):
                     f"initializing external backend ({type(self.backend).__name__}).")
         else:
             self.approximant = lalsim.SimInspiralGetApproximantFromString(self.approx_name)
+            if self.approx_name == "IMRPhenomXPHM":
+                print("IMRPhenomXPHM will use SpinTaylor angles (PhenomXPrecVersion=300)")
             self.backend = None
         self.antenna_and_time_manager = AntennaAndTimeManager(ifos, *args, **kwargs)
 
@@ -805,6 +807,8 @@ class WaveformManager(LogisticParameterManager):
         distance = dist_mpc * 1e6 * lal.PC_SI
 
         param_dict = lal.CreateDict()
+        if self.approx_name == "IMRPhenomXPHM":
+            lalsim.SimInspiralWaveformParamsInsertPhenomXPrecVersion(param_dict, 300)
 
         # if using an SXS waveform
         if self.approximant==90:
