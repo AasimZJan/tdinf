@@ -453,7 +453,10 @@ def eryn_sample_steps(n_steps, nwalkers, burnin, thin, max_samples=None):
         cap_stride = max(int(np.ceil(available / float(cap))), 1)
         while (available - 1) // cap_stride + 1 > cap:                       # the first possible step is kept as well as the last
             cap_stride += 1
+        if cap_stride < stride:
+            print(f"Requested samples require thinning ({cap_stride}) by a smaller factor than computed ({stride}), hence the final samples will be lower than requested.")
         stride = max(stride, cap_stride)
+        print(f"Samples thinned by = {stride}")
     last = int(n_steps) - 1
     first = last - stride * ((last - int(burnin)) // stride)
     return np.arange(first, int(n_steps), stride)
